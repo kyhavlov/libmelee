@@ -71,6 +71,10 @@ class MenuHelper():
                 Only makes sense for Slippi >= 3.19.0.
         """
 
+        if gamestate.custom.get("matchmaking_error"):
+            self._tap_button(controller, enums.Button.BUTTON_Z)
+            return
+
         if gamestate.menu_state != enums.Menu.STAGE_SELECT and self.stage_selected:
             self.stage_selected = False
             self.frames_on_stage = 0
@@ -90,10 +94,17 @@ class MenuHelper():
                         connect_code=connect_code)
             else:
                 self.name_tag_index = 0
+                self.inputs_live = False
                 ai_state = gamestate.players[controller.port]
                 
-                # quick hack to toggle teams mode
-                #print("character: ", ai_state.character, character_selected)
+                # Online selections can change between games without recreating
+                # the helper. Invalidate stale selections, but let choose_character
+                # complete new selections and release their held inputs.
+                if gamestate.menu_state == enums.Menu.SLIPPI_ONLINE_CSS:
+                    target = (enums.Character.ZELDA if character_selected == enums.Character.SHEIK
+                              else character_selected)
+                    if ai_state.character != target or ai_state.cpu_level != cpu_level:
+                        self.done_selecting_character[controller.port] = False
 
                 if not self.done_selecting_character[controller.port]:
                     '''if controller.port == 1:
@@ -118,6 +129,15 @@ class MenuHelper():
                 elif controller.port == 1 and len(desired_teams) > 0 and not self.done_configuring_teams(desired_teams):
                     self.configure_teams(gamestate, controller, desired_teams, teams_connect_code is not None)
                 elif controller.port == 1:
+                    if gamestate.menu_state == enums.Menu.SLIPPI_ONLINE_CSS:
+                        # The offline Ready to Fight banner is not online readiness.
+                        # Menu observations can skip frames; pulse from sent input,
+                        # not frame parity, so every retry gets a fresh Start edge.
+                        if autostart:
+                            self._tap_button(controller, enums.Button.BUTTON_START)
+                        else:
+                            controller.release_all()
+                        return
                     if gamestate.frame % 2 == 0:
                         controller.release_all()
                         return
@@ -744,13 +764,16 @@ class MenuHelper():
         self.stage_selected = True
         self.frames_on_stage = 0
 
+    @staticmethod
+    def _tap_button(controller: Controller, button: enums.Button):
+        was_pressed = controller.prev.button[button]
+        controller.release_all()
+        if not was_pressed:
+            controller.press_button(button)
+
     def skip_postgame(self, controller: Controller):
         """ Spam the start button """
-        #Alternate pressing start and letting go
-        if controller.prev.button[enums.Button.BUTTON_START] == False:
-            controller.press_button(enums.Button.BUTTON_START)
-        else:
-            controller.release_button(enums.Button.BUTTON_START)
+        self._tap_button(controller, enums.Button.BUTTON_START)
 
     @staticmethod
     def change_controller_status(

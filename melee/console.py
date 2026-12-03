@@ -16,6 +16,7 @@ import os
 import stat
 import configparser
 import csv
+import signal
 import subprocess
 import platform
 import math
@@ -308,7 +309,9 @@ class Console:
                  enable_ffw=False,
                  dump_config: Optional[DumpConfig] = None,
                  debug: bool = False,
-                 force_lan_ip: str = "",
+                 force_lan_ip: Optional[str] = None,
+                 replay_month_folders: bool = False,
+                 force_netplay_port: Optional[int] = None,
                 ):
         """Create a Console object
 
@@ -345,6 +348,7 @@ class Console:
                 Only works with mainline dolphin, Ishiiruka ignores this option.
             save_replays (bool): Save slippi replays.
             replay_dir (str): Directory to save replays to. Defaults to "~/Slippi".
+            replay_month_folders (bool): Save replays in YYYY-MM subdirectories.
             user_json_path (str): Path to custom user.json for netplay. Doesn't work on
                 Mac as the path is hardcoded.
             log_level (int): Dolphin log level.
@@ -357,6 +361,8 @@ class Console:
             enable_ffw (bool): Enable fast-forward mode. Useful for bot training. Must
                 have use_exi_inputs=True.
             dump_config (DumpConfig): Settings for video dumps.
+            force_lan_ip (str): Override Dolphin's netplay LAN IP.
+            force_netplay_port (int): Override Dolphin's netplay port.
         """
         self.logger = logger
         self.is_dolphin = is_dolphin
@@ -413,6 +419,7 @@ class Console:
         self.emulation_speed = emulation_speed
         self.save_replays = save_replays
         self.replay_dir = replay_dir
+        self.replay_month_folders = replay_month_folders
         self.user_json_path = user_json_path
         self.log_level = log_level
         self.log_types = log_types
@@ -425,6 +432,7 @@ class Console:
         self.dump_config = dump_config
         self.debug = debug
         self._force_lan_ip = force_lan_ip
+        self._force_netplay_port = force_netplay_port
 
         # Keep a running copy of the last gamestate produced
         self._prev_gamestate = GameState()
@@ -573,7 +581,8 @@ class Console:
             env.update(environment_vars)
 
         #print("dolphin command: ", command)
-        self._process = subprocess.Popen(command, env=env)
+        self._process = subprocess.Popen(
+            command, env=env, start_new_session=os.name == "posix")
 
     def stop(self):
         """ Stop the console.
@@ -587,7 +596,13 @@ class Console:
             # If dolphin, kill the process
             if self._process is not None:
                 # Sadly dolphin doesn't respect terminate
-                self._process.kill()
+                if os.name == "posix":
+                    try:
+                        os.killpg(self._process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    self._process.kill()
                 self._process.wait()
                 self._process = None
 
@@ -631,6 +646,8 @@ class Console:
           config.set("Slippi", "SaveReplays", str(self.save_replays))
           if self.replay_dir:
               config.set("Slippi", "ReplayDir", self.replay_dir)
+          config.set(
+              "Slippi", "ReplayMonthFolders", str(self.replay_month_folders))
         else:
           config.set("Core", 'SlippiEnableSpectator', "True")
           config.set("Core", 'SlippiSpectatorLocalPort', str(self.slippi_port))
@@ -640,10 +657,15 @@ class Console:
           config.set("Core", "SlippiSaveReplays", str(self.save_replays))
           if self.replay_dir:
               config.set("Core", "SlippiReplayDir", self.replay_dir)
+          config.set(
+              "Core", "SlippiReplayMonthFolders", str(self.replay_month_folders))
 
-        if self._force_lan_ip != "":
+        if self._force_lan_ip:
             config.set("Core", 'SlippiForceLanIp', "True")
-            config.set("Core", 'SlippiLanIp', str(self._force_lan_ip))
+            config.set("Core", 'SlippiLanIp', self._force_lan_ip)
+        if self._force_netplay_port is not None:
+            config.set("Core", 'SlippiForceNetplayPort', "True")
+            config.set("Core", 'SlippiNetplayPort', str(self._force_netplay_port))
 
         # Turn on background input so we don't need to have window focus on dolphin
         config.set("Input", 'backgroundinput', "True")
@@ -837,10 +859,25 @@ class Console:
                     else:
                         frame_ended = self.__handle_slippstream_events(message["payload"], self._temp_gamestate)
 
+            elif message["type"] == "end_game":
+                # Blocking Dolphin input can prevent the first menu frame from
+                # arriving. Return the boundary now so the next step flushes input.
+                self._temp_gamestate = GameState()
+                self._temp_gamestate.menu_state = enums.Menu.UNKNOWN_MENU
+                for controller in self.controllers:
+                    controller.release_all()
+                frame_ended = True
+
             elif message["type"] == "menu_event":
                 if len(message["payload"]) > 0:
                     self.__handle_slippstream_menu_event(base64.b64decode(message["payload"]), self._temp_gamestate)
                     frame_ended = True
+
+            elif message["type"] == "matchmaking_error":
+                self._temp_gamestate.menu_state = enums.Menu.UNKNOWN_MENU
+                self._temp_gamestate.custom["matchmaking_error"] = message.get("message", "")
+                self._temp_gamestate.custom["matchmaking_state"] = message.get("state", -1)
+                frame_ended = True
 
             elif self._use_manual_bookends and message["type"] == "frame_end" and self._frame != -10000:
                 frame_ended = True
@@ -1365,15 +1402,24 @@ class Console:
 
         Modifies specified gamestate based on the event bytes
          """
-        # Some Slippi builds can emit short/non-menu payloads as menu_event
-        # around online transitions. Ignore them rather than crashing callers.
-        if len(event_bytes) <= 0x3C:
+        # Online transitions can emit short menu_event payloads before a full
+        # menu frame arrives. Do not return a default IN_GAME state here: bot
+        # menuing depends on seeing a real/non-game menu state after games end.
+        if len(event_bytes) < 0x3:
+            gamestate.menu_state = enums.Menu.UNKNOWN_MENU
             logging.warning(
-                "Ignoring short Slippstream menu event payload: len=%d",
+                "Short Slippstream menu event missing scene: len=%d",
                 len(event_bytes))
             return
 
         scene = np.ndarray((1,), ">H", event_bytes, 0x1)[0]
+        if len(event_bytes) <= 0x3C:
+            gamestate.menu_state = enums.Menu.UNKNOWN_MENU
+            logging.warning(
+                "Short Slippstream menu event: len=%d scene=0x%04x",
+                len(event_bytes), scene)
+            return
+
         if scene == 0x02:
             gamestate.menu_state = enums.Menu.CHARACTER_SELECT
             # All the controller ports are active on this screen

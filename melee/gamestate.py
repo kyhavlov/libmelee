@@ -44,6 +44,7 @@ class WhispyBlowDirection(Enum):
 class StadiumTransformationEvent(Enum):
     """Pokemon Stadium transformation event types"""
     FINISHED = 0
+    UNKNOWN = 1
     INITIALIZE = 2
     ON_MONITOR = 3
     PREVIOUS_RECEDING = 4
